@@ -1,9 +1,7 @@
 // Ohne Klick zuordnen, je Konto einschaltbar: eindeutige Zahlungseingänge zu Ausgangsrechnungen, PayPal-Gebühren (auto-gebuehren.ts)
 
 import { AMAZON_FREMDWAEHRUNGEN, eindeutigeRechnungszahlung, type OpenItem, suggestMatches } from "@haben/core";
-import { INTERNAL_PROVIDERS } from "@haben/import";
-import { and, eq, isNull, notInArray, type SQL, sql } from "drizzle-orm";
-import type { AnyPgColumn } from "drizzle-orm/pg-core";
+import { and, eq, isNull } from "drizzle-orm";
 import { formatDate } from "../../../lib/format.ts";
 import { db, schema } from "../../db/index.ts";
 import { periodReported } from "../buchhaltung/index.ts";
@@ -13,17 +11,13 @@ import type { AutoLauf, Meldung } from "./auto-meldungen.ts";
 import { AUTO_ZUORDNUNG_ACTOR } from "./auto-zuordnung-kennzeichen.ts";
 import { ohneZurueckgeholte, type ZahlungZurRechnung, zahlungenZu } from "./auto-zuordnung-rueckbuchung.ts";
 import { bestaetigeVorschlaege, type NurWenn } from "./bestaetigen.ts";
+import { externeHerkunft } from "./externe-herkunft.ts";
+import { unter } from "./id-liste.ts";
 import { openItems } from "./offene-posten.ts";
 import { listenGrenze, listTransactions, UMSATZ_LISTENLIMIT } from "./transaction-list.ts";
 import { mitHinweisen } from "./umsatzauswahl.ts";
 
 export { AUTO_ZUORDNUNG_ACTOR };
-
-/**
- * Die IDs als ein Array-Parameter statt als Liste: Alle offenen Eingänge können mehr sein, als der Treiber Parameter je
- * Abfrage nimmt (65 533), wie in rechnungen/zahlungsstand.ts
- */
-const unter = (spalte: AnyPgColumn, ids: readonly string[]): SQL => sql`${spalte} = any(${sql.param([...ids])}::uuid[])`;
 
 /** Was die Prüfung vom Umsatz und seinem Konto braucht, die Liste der Umsätze aber nicht führt; es ändert sich nie */
 interface Merkmale {
@@ -85,35 +79,6 @@ async function kontenMitAutomatik(): Promise<string[]> {
 }
 
 /**
- * Welche dieser Umsätze aus einer externen Quelle der REST-API kamen (externe-quellen.ts). Das Recht `bank:importieren`
- * liefert nur und bucht nichts; bucht die Automatik solche Umsätze, setzte jedes Token mit Nummer und Betrag einer Rechnung
- * sie auf bezahlt. Dazu zählt ein Umsatz, den eine Person nach einem Konflikt als weiteren übernommen hat
- * (import-konflikt.ts): Die Klärung legt ihn an, bestätigt aber keine Zuordnung. Die eigenen Abrufe von Haben
- * (`INTERNAL_PROVIDERS`) zählen nicht dazu. Eine Quelle liefert nur auf ihr eigenes Konto, das Konto steckt also im Umsatz.
- */
-async function ausExternerQuelle(umsatzIds: readonly string[]): Promise<Set<string>> {
-  const m = schema.importMovements;
-  const q = schema.importSources;
-  const r = schema.importResolutions;
-  const extern = notInArray(q.provider, [...INTERNAL_PROVIDERS]);
-  const [geliefert, uebernommen] = await Promise.all([
-    db
-      .selectDistinct({ id: m.transactionId })
-      .from(m)
-      .innerJoin(q, eq(q.id, m.sourceId))
-      .where(and(unter(m.transactionId, umsatzIds), extern)),
-    db
-      .selectDistinct({ id: r.transactionId })
-      .from(r)
-      .innerJoin(schema.importConflicts, eq(schema.importConflicts.id, r.conflictId))
-      .innerJoin(m, eq(m.id, schema.importConflicts.movementId))
-      .innerJoin(q, eq(q.id, m.sourceId))
-      .where(and(unter(r.transactionId, umsatzIds), extern)),
-  ]);
-  return new Set([...geliefert, ...uebernommen].flatMap((row) => (row.id ? [row.id] : [])));
-}
-
-/**
  * Alle offenen Eingänge dieser Konten aus der Umsatzliste, die je Abfrage höchstens eine Seite liefert: die erste Seite,
  * und steht sie an der Grenze, die übrigen Seiten nach der Zahl der Treffer.
  */
@@ -127,8 +92,10 @@ async function alleOffenenEingaenge(kontoIds: readonly string[]) {
 }
 
 /**
- * Offene Eingänge dieser Konten, die nie zugeordnet waren und nicht über die REST-API kamen. Wer eine Zuordnung aufhebt,
- * hat entschieden: Die Automatik bucht denselben Umsatz nicht wieder.
+ * Offene Eingänge dieser Konten, die nie zugeordnet waren und nicht über die REST-API kamen (externeHerkunft). Das Recht
+ * `bank:importieren` liefert nur und bucht nichts; bucht die Automatik solche Umsätze, setzte jedes Token mit Nummer und
+ * Betrag einer Rechnung sie auf bezahlt. Auch wer nach einem Konflikt einen weiteren Umsatz übernimmt, bestätigt damit
+ * keine Zuordnung. Wer eine Zuordnung aufhebt, hat entschieden: Die Automatik bucht denselben Umsatz nicht wieder.
  */
 async function offeneEingaenge(kontoIds: readonly string[]) {
   const umsaetze = await alleOffenenEingaenge(kontoIds);
@@ -137,7 +104,7 @@ async function offeneEingaenge(kontoIds: readonly string[]) {
   const ids = umsaetze.map((umsatz) => umsatz.id);
   const [beruehrt, extern] = await Promise.all([
     db.selectDistinct({ id: schema.allocations.transactionId }).from(schema.allocations).where(unter(schema.allocations.transactionId, ids)),
-    ausExternerQuelle(ids),
+    externeHerkunft(ids),
   ]);
   const schonZugeordnet = new Set(beruehrt.map((row) => row.id));
   return umsaetze.filter((umsatz) => !schonZugeordnet.has(umsatz.id) && !extern.has(umsatz.id));

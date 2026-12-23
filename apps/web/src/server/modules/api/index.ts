@@ -3,7 +3,8 @@
  * API-Tokens aus dem Modul mcp und einer OpenAPI-Beschreibung unter /api/v1/openapi.json. Festschreiben (samt Buchung)
  * und Versenden nur für Entwürfe einer externen Quelle mit dem Recht rechnungen:festschreiben (invoice-finalize.ts, #1918),
  * Mahnen nur für Rechnungen derselben Quelle mit rechnungen:mahnen (invoice-dunning.ts, #3562);
- * Belege ändern und buchen nur mit eigenen Rechten und Versionsprüfung (belege-bearbeiten.ts, #439).
+ * Belege ändern und buchen nur mit eigenen Rechten und Versionsprüfung (belege-bearbeiten.ts, #439);
+ * Bankumsätze mit ihren Zuordnungen nur lesen, mit bank:lesen (bankumsaetze.ts, #2857).
  *
  * Öffentliche Schnittstelle des Moduls: Andere Module, Server Functions und Routen importieren nur von hier
  * (Modulgrenzen, scripts/modulgrenzen/regel.ts).
