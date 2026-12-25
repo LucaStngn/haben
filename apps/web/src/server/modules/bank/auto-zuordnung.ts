@@ -1,18 +1,19 @@
-// Ohne Klick zuordnen, je Konto einschaltbar: eindeutige Zahlungseingänge zu Ausgangsrechnungen, PayPal-Gebühren (auto-gebuehren.ts)
+// Ohne Klick zuordnen, je Konto einschaltbar: eindeutige Zahlungseingänge zu Ausgangsrechnungen, Rücklastschriften (auto-ruecklastschrift.ts),
+// PayPal-Gebühren (auto-gebuehren.ts)
 
 import { AMAZON_FREMDWAEHRUNGEN, eindeutigeRechnungszahlung, type OpenItem, suggestMatches } from "@haben/core";
 import { and, eq, isNull } from "drizzle-orm";
-import { formatDate } from "../../../lib/format.ts";
 import { db, schema } from "../../db/index.ts";
 import { periodReported } from "../buchhaltung/index.ts";
 import { ownAccounts } from "./accounts.ts";
 import { gebuehrenBuchen } from "./auto-gebuehren.ts";
-import type { AutoLauf, Meldung } from "./auto-meldungen.ts";
+import { type AutoLauf, type Meldung, zeitraumGemeldet } from "./auto-meldungen.ts";
+import { ruecklastschriftenBuchen } from "./auto-ruecklastschrift.ts";
+import { unter, zugeordnet } from "./auto-umsaetze.ts";
 import { AUTO_ZUORDNUNG_ACTOR } from "./auto-zuordnung-kennzeichen.ts";
 import { ohneZurueckgeholte, type ZahlungZurRechnung, zahlungenZu } from "./auto-zuordnung-rueckbuchung.ts";
 import { bestaetigeVorschlaege, type NurWenn } from "./bestaetigen.ts";
 import { externeHerkunft } from "./externe-herkunft.ts";
-import { unter } from "./id-liste.ts";
 import { openItems } from "./offene-posten.ts";
 import { listenGrenze, listTransactions, UMSATZ_LISTENLIMIT } from "./transaction-list.ts";
 import { mitHinweisen } from "./umsatzauswahl.ts";
@@ -110,12 +111,6 @@ async function offeneEingaenge(kontoIds: readonly string[]) {
   return umsaetze.filter((umsatz) => !schonZugeordnet.has(umsatz.id) && !extern.has(umsatz.id));
 }
 
-/** Ob der Umsatz eine Zuordnung hat, etwa aus einem gleichzeitigen Lauf (Import und stündlicher Lauf) oder von Hand */
-async function zugeordnet(transactionId: string): Promise<boolean> {
-  const [zeile] = await db.select({ id: schema.allocations.id }).from(schema.allocations).where(eq(schema.allocations.transactionId, transactionId)).limit(1);
-  return zeile !== undefined;
-}
-
 /**
  * Die zuletzt gemeldete Meldung je Umsatz im stündlichen Lauf. Ein Eingang, der sich nie buchen lässt, soll die
  * Überwachung nicht jede Stunde neu warnen lassen (docs/installation-ueberwachung.md: ein Fehler zählt einmal, dann
@@ -156,10 +151,9 @@ async function kandidatenVon(eingaenge: Awaited<ReturnType<typeof offeneEingaeng
  * beim Zahlungsdienstleister brutto, seine Gebühr bleibt ein eigener Umsatz (auto-gebuehren.ts bucht sie bei PayPal auf Wunsch).
  * Jeder Umsatz in seiner eigenen Transaktion: Scheitert einer, bleiben die anderen gebucht, und zwei Eingänge zur selben
  * Rechnung buchen nur den ersten, weil der zweite danach keinen Vorschlag mehr hat. Bleibt der erste liegen, auch
- * weil ihn nur eine Person zuordnen darf, bleibt es auch der zweite. Ohne eingeschaltetes Konto kostet der Lauf eine Abfrage.
+ * weil ihn nur eine Person zuordnen darf, bleibt es auch der zweite.
  */
-async function rechnungenZuordnen(): Promise<AutoLauf> {
-  const kontoIds = await kontenMitAutomatik();
+async function rechnungenZuordnen(kontoIds: readonly string[]): Promise<AutoLauf> {
   const eingaenge = kontoIds.length > 0 ? await offeneEingaenge(kontoIds) : [];
   const auswahl = eingaenge.length > 0 ? await kandidatenVon(eingaenge) : null;
   if (!auswahl) return { gebucht: 0, meldungen: [] };
@@ -167,7 +161,7 @@ async function rechnungenZuordnen(): Promise<AutoLauf> {
   const meldungen: Meldung[] = [];
   const liegengeblieben = new Set<string>();
   for (const { eingang, item } of auswahl.zahlungen) {
-    const { id, bookingDate, counterpartyName } = eingang;
+    const { id, bookingDate } = eingang;
     if (liegengeblieben.has(item.id)) continue;
     if (!auswahl.eindeutig.has(id)) {
       liegengeblieben.add(item.id);
@@ -176,12 +170,8 @@ async function rechnungenZuordnen(): Promise<AutoLauf> {
     // Von Hand bucht Haben auch in einen gemeldeten Monat, und der Abgleich im Journal verlangt danach eine berichtigte
     // Meldung; ohne Klick sähe das niemand. Ein abgeschlossenes Jahr ließe die Buchung ohnehin scheitern
     if (await periodReported(db, bookingDate)) {
-      const umsatz = `${counterpartyName || "ohne Gegenpartei"} vom ${formatDate(bookingDate)}`;
       liegengeblieben.add(item.id);
-      meldungen.push({
-        umsatzId: id,
-        text: `Automatische Zuordnung: Der Umsatz ${umsatz} bleibt ein Vorschlag, sein Zeitraum ist schon gemeldet (Voranmeldung, Jahreserklärung oder abgeschlossenes Jahr). Ordne ihn von Hand zu, wenn er dorthin gehört.`,
-      });
+      meldungen.push(zeitraumGemeldet(eingang));
       continue;
     }
     try {
@@ -197,17 +187,20 @@ async function rechnungenZuordnen(): Promise<AutoLauf> {
 }
 
 /**
- * Ein Lauf der Automatik mit seinen Meldungen. `einmalMelden` (stündlicher Lauf, scheduler.ts) lässt Meldungen weg, die
+ * Ein Lauf der Automatik mit seinen Meldungen. Die Rücklastschriften zuerst: Sie öffnen ihre Rechnung wieder, und eine neue
+ * Zahlung aus demselben Auszug findet sie dann. `einmalMelden` (stündlicher Lauf, scheduler.ts) lässt Meldungen weg, die
  * schon im vorigen Lauf zum selben Umsatz kamen; nach einem Import stehen alle im Log.
  */
 export async function automatischZuordnen({ einmalMelden = false }: { einmalMelden?: boolean } = {}): Promise<{
   gebucht: number;
   fehler: string[];
 }> {
-  const rechnungen = await rechnungenZuordnen();
+  const kontoIds = await kontenMitAutomatik();
+  const ruecklastschriften = await ruecklastschriftenBuchen(kontoIds);
+  const rechnungen = await rechnungenZuordnen(kontoIds);
   const gebuehren = await gebuehrenBuchen();
-  const gebucht = rechnungen.gebucht + gebuehren.gebucht;
-  const meldungen = [...rechnungen.meldungen, ...gebuehren.meldungen];
+  const gebucht = ruecklastschriften.gebucht + rechnungen.gebucht + gebuehren.gebucht;
+  const meldungen = [...ruecklastschriften.meldungen, ...rechnungen.meldungen, ...gebuehren.meldungen];
   if (!einmalMelden) return { gebucht, fehler: meldungen.map((m) => m.text) };
   const neu = meldungen.filter((m) => gemeldet.get(m.umsatzId) !== m.text);
   gemeldet.clear();

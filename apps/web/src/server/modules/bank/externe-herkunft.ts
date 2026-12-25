@@ -1,7 +1,7 @@
 import { INTERNAL_PROVIDERS, type MovementComponent } from "@haben/import";
 import { and, eq, notInArray } from "drizzle-orm";
 import { db, schema, type Tx } from "../../db/index.ts";
-import { unter } from "./id-liste.ts";
+import { unter } from "./auto-umsaetze.ts";
 
 /** Woher ein Umsatz aus einer externen Quelle kam, mit den Kennungen, unter denen der Dienst ihn geliefert hat */
 interface ExterneHerkunft {
